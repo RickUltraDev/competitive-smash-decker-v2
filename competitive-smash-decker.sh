@@ -42,6 +42,38 @@ text_info() {
 	zen_nospam --text-info --width=500 --height=500 --title="$1" --filename="$2"
 }
 
+# ini helpers (used for Project+ Dolphin settings); keep every setting not being changed
+# merge_ini <target.ini> <template.ini>: copy every key from the template into the target
+merge_ini() {
+	python3 -I - "$1" "$2" <<'PY'
+import configparser, sys
+def load(path):
+	c = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",))
+	c.optionxform = str
+	c.read(path, encoding="utf-8")
+	return c
+target, template = load(sys.argv[1]), load(sys.argv[2])
+for section in template.sections():
+	if not target.has_section(section):
+		target.add_section(section)
+	for key, value in template.items(section):
+		target.set(section, key, value)
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+	target.write(f)
+PY
+}
+
+# set_ini <file.ini> <section> <key> <value>
+set_ini() {
+	local tmpl
+	tmpl=$(mktemp) || return 1
+	printf '[%s]\n%s = %s\n' "$2" "$3" "$4" > "$tmpl"
+	merge_ini "$1" "$tmpl"
+	local status=$?
+	rm -f "$tmpl"
+	return $status
+}
+
 # menus
 main_menu() {
 	zen_nospam --width 700 --height 350 --list --radiolist --multiple --title "$title"\
@@ -81,12 +113,22 @@ projectplus_menu() {
 	--column ""\
 	--column "Option"\
 	--column="Description"\
-	FALSE Download "Download or update Project+"\
+	FALSE Download "Download or update Project+ (official Flatpak and SD card)"\
 	FALSE Configure "Configure or play Project+"\
 	FALSE Changelog "View changelog (will open your web browser)"\
-	FALSE Shortcut "Create desktop and Applications shortcut"\
-	FALSE SteamDeck "Download a pre-configured Steam Deck graphics and configuration template"\
+	FALSE Shortcut "Create a desktop shortcut"\
+	FALSE SteamDeck "Apply Steam Deck graphics, configuration and controller settings"\
 	TRUE Exit "Exit this submenu"
+}
+
+projectplus_setup_menu() {
+	zen_nospam --width 700 --height 250 --list --radiolist --title "$title"\
+	--text "How will you play Project+?"\
+	--column ""\
+	--column "Setup"\
+	--column="What happens"\
+	TRUE Handheld "Steam Deck only: pressing B closes the game in Desktop Mode (not in Game Mode)"\
+	FALSE Keyboard "Keyboard connected: B doesn't close the game (close it with the keyboard)"
 }
 
 hdr_menu() {
@@ -121,10 +163,17 @@ ultimate_ROM=$HOME/Emulation/roms/switch/ssbu.nsp
 # executables
 slippi_launcher=$HOME/Applications/Slippi-Launcher/Slippi-Launcher.AppImage
 slippi=$HOME/.config/Slippi\ Launcher/netplay/Slippi_Online-x86_64.AppImage
-project_plus=$HOME/Applications/ProjectPlus/Faster_Project_Plus-x86-64.AppImage
 hdr_launcher=$HOME/Applications/HDR/HDRLauncher.AppImage
 
+# Project+ (official Flatpak)
+project_plus_app=org.projectplusgame.project-plus-dolphin
+project_plus_releases=https://api.github.com/repos/Project-Plus-Development-Team/Project-Plus-Dolphin/releases/latest
+project_plus_user=$HOME/.var/app/$project_plus_app/data/project-plus-dolphin/user
+project_plus_sd=$project_plus_user/Wii/sd.raw
+
 # paths
+# where this script downloads its own templates from (v2 repo)
+repo_raw=https://github.com/RickUltraDev/competitive-smash-decker-v2/raw/main
 yuzu_path=$HOME/.local/share/yuzu
 
 # Check if GitHub is reachable
@@ -259,92 +308,117 @@ Choice=$(main_menu)
 				break
 					
 			elif [ "$Choice" == "Download" ]; then
-				mkdir -p ProjectPlus
-				cd ProjectPlus
-				
-				# remove files if they have been previously downloaded
-				rm -rf *
+				# Download the official Project+ Netplay Flatpak package into a temporary
+				# folder, install the Flatpak, then put its SD card where Dolphin expects it.
+				mkdir -p "$HOME/Applications"
+				staging=$(mktemp -d "$HOME/Applications/.projectplus-download-XXXXXX") || { error "Could not create a temporary download folder."; continue; }
 				
 				(
-				echo "33"
-				echo "# Downloading files..."
-				curl -L https://api.github.com/repos/jlambert360/FPM-AppImage/releases/latest | grep "browser_download_url" | cut -d : -f 2,3 | tr -d \" | wget -qi -
+				set -o pipefail
+				echo "5"
+				echo "# Finding the latest Project+ release..."
+				# (-o: works whether GitHub sends the release info on one line or many)
+				zip_url=$(curl -fsSL "$project_plus_releases" | grep -o '"browser_download_url": *"[^"]*"' | cut -d '"' -f 4 | grep '\.Netplay\.Linux\.Flatpak\.zip$' | head -1) || exit 1
+				[ -n "$zip_url" ] || exit 1
 				
-				echo "66"
+				echo "10"
+				echo "# Downloading Project+ (about 1.8 GB, this takes a while)..."
+				wget -q -O "$staging/projectplus.zip" "$zip_url" || exit 1
+				
+				echo "80"
 				echo "# Extracting..."
-				tar -xf Launcher.tar.gz
-				tar -xf sd.tar.gz
-				
-				chmod +x $project_plus
-				
-				echo "90"
-				echo "# Cleaning up..."
-				rm Launcher.tar.gz sd.tar.gz
+				unzip -q -o -j "$staging/projectplus.zip" '*.flatpak' 'sd.raw' -d "$staging" || exit 1
+				rm -f "$staging/projectplus.zip"
+				ls "$staging"/*.flatpak > /dev/null 2>&1 && [ -f "$staging/sd.raw" ] || exit 1
 				) | progress_bar ""
 				
-				info "Project+ downloaded/updated!"
+				if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+					rm -rf "$staging"
+					error "Project+ download failed. Nothing was changed.\n\nCheck your internet connection and free space, then try again."
+					continue
+				fi
 				
-				cd $HOME/Applications
+				# install for this user only, so no password is needed
+				echo -e "\nInstalling the Project+ Flatpak..."
+				if ! flatpak install --user --assumeyes --reinstall --bundle "$staging"/*.flatpak; then
+					rm -rf "$staging"
+					error "Installing the Project+ Flatpak failed. Your Project+ install and SD card were not changed."
+					continue
+				fi
+				
+				# put the new SD card in Dolphin's Wii folder (replaces the old one)
+				mkdir -p "$project_plus_user/Wii"
+				mv -f "$staging/sd.raw" "$project_plus_sd"
+				rm -rf "$staging"
+				
+				# point Dolphin at the SD card (and the Brawl ISO, if it's there)
+				mkdir -p "$project_plus_user/Config"
+				if set_ini "$project_plus_user/Config/Dolphin.ini" General WiiSDCardPath "$project_plus_sd" \
+				&& { ! [ -f "$brawl_ROM" ] || set_ini "$project_plus_user/Config/Dolphin.ini" Core DefaultISO "$brawl_ROM"; }; then
+					info "Project+ downloaded/updated!"
+				else
+					error "Project+ was installed, but its SD card setting could not be updated.\n\nSet it in Dolphin under Config > Wii > SD Card Path:\n$project_plus_sd"
+				fi
 			
 			elif [ "$Choice" == "Configure" ]; then
-				if ! [ -f $project_plus ]; then
-					error "Project+ AppImage not found."
+				if ! flatpak info "$project_plus_app" > /dev/null 2>&1; then
+					error "Project+ is not installed. Use \"Download\" first."
 				else
-					exec $project_plus
+					exec flatpak run "$project_plus_app"
 				fi
 			
 			elif [ "$Choice" == "Changelog" ]; then
 				xdg-open https://projectplusgame.com/changes
 
 			elif [ "$Choice" == "Shortcut" ]; then
-				echo -e "\nFetching icon..."
-				sleep 1
-				wget https://raw.githubusercontent.com/FunctionDJ/project-plus-assets/master/logos/v3/dolphin.ico
-				mv dolphin.ico $HOME/Applications/ProjectPlus/
-
+				# the Flatpak already adds Project+ to the Applications menu; this adds a desktop shortcut
+				tmp=$(mktemp -d) || { error "Could not create a temporary folder."; continue; }
 				echo -e "\nFetching desktop shortcut..."
-				sleep 1
-				wget https://github.com/the-outcaster/competitive-smash-decker/raw/main/projectplus/projectplus.desktop
-
-				echo -e "\nCopying to desktop..."
-				cp projectplus.desktop $HOME/Desktop/
-				echo -e "\nCopying to Applications menu..."
-				cp projectplus.desktop $HOME/.local/share/applications/
-				rm projectplus.desktop
-
-				info "Project+ shortcut added!"
+				if wget -q -O "$tmp/projectplus.desktop" "$repo_raw/projectplus/projectplus.desktop"; then
+					mkdir -p "$HOME/Desktop"
+					chmod +x "$tmp/projectplus.desktop"
+					cp "$tmp/projectplus.desktop" "$HOME/Desktop/"
+					info "Project+ shortcut added to your desktop!"
+				else
+					error "Could not download the Project+ shortcut. Check your internet connection and try again."
+				fi
+				rm -rf "$tmp"
 
 			elif [ "$Choice" == "SteamDeck" ]; then
-				if ( question "This will overwrite any existing settings that you have for Project+. Proceed?" ); then
-				yes |
-					echo -e "\nDownloading configuration template..."
-					sleep 1
-					wget https://github.com/the-outcaster/competitive-smash-decker/raw/main/projectplus/Dolphin.ini
-
-					echo -e "\nDownloading graphics template..."
-					sleep 1
-					wget https://github.com/the-outcaster/competitive-smash-decker/raw/main/projectplus/GFX.ini
-
-					echo -e "\nDownloading Steam Deck controller profile..."
-					sleep 1
-					wget https://github.com/the-outcaster/competitive-smash-decker/raw/main/projectplus/deck.ini
-
-					echo -e "\nMoving configuration file..."
-					sleep 1
-					mkdir -p $HOME/.config/FasterPPlus/ # make this dir in case the user hasn't run P+ yet
-					mv Dolphin.ini $HOME/.config/FasterPPlus/
-
-					echo -e "\nMoving graphics config file..."
-					sleep 1
-					mv GFX.ini $HOME/.config/FasterPPlus/
-
-					echo -e "\nMoving controller profile..."
-					sleep 1
-					mkdir -p $HOME/.config/FasterPPlus/Profiles/ # make this dir in case the user hasn't run P+ yet
-					mkdir -p $HOME/.config/FasterPPlus/Profiles/GCPad/
-					mv deck.ini $HOME/.config/FasterPPlus/Profiles/GCPad/
-
-					info "Steam Deck template downloaded!"
+				if ( question "This will apply the Steam Deck settings, controller layout and hotkeys to Project+. Proceed?" ) \
+				&& setup=$(projectplus_setup_menu) && [ -n "$setup" ]; then
+					tmp=$(mktemp -d) || { error "Could not create a temporary folder."; continue; }
+					echo -e "\nDownloading configuration, graphics, controller and hotkey templates..."
+					# Hotkeys.ini: Dolphin's default hotkeys minus the ones Steam's Desktop Layout
+					# triggers by accident (left stick = arrows -> volume, B = Escape -> stop)
+					if wget -q -O "$tmp/Dolphin.ini" "$repo_raw/projectplus/Dolphin.ini" \
+					&& wget -q -O "$tmp/GFX.ini" "$repo_raw/projectplus/GFX.ini" \
+					&& wget -q -O "$tmp/GCPadNew.ini" "$repo_raw/projectplus/GCPadNew.ini" \
+					&& wget -q -O "$tmp/Hotkeys.ini" "$repo_raw/projectplus/Hotkeys.ini"; then
+						config="$project_plus_user/Config"
+						# Handheld: keep Dolphin's Stop hotkey (Escape = Steam's B) so the game can be closed without a keyboard
+						if [ "$setup" == "Handheld" ]; then
+							sed -i 's|^General/Stop = *$|General/Stop = Escape|' "$tmp/Hotkeys.ini"
+						fi
+						
+						# the template assumes the user is "deck"; use the real home folder
+						sed -i "s|/home/deck|$HOME|g" "$tmp/Dolphin.ini"
+						
+						echo -e "\nApplying templates..."
+						mkdir -p "$config"
+						# only the settings in the templates change; everything else is kept
+						if merge_ini "$config/Dolphin.ini" "$tmp/Dolphin.ini" \
+						&& merge_ini "$config/GFX.ini" "$tmp/GFX.ini" \
+						&& merge_ini "$config/GCPadNew.ini" "$tmp/GCPadNew.ini" \
+						&& merge_ini "$config/Hotkeys.ini" "$tmp/Hotkeys.ini"; then
+							info "Steam Deck template applied!"
+						else
+							error "Applying the Steam Deck template failed."
+						fi
+					else
+						error "Could not download the Steam Deck template. Your settings were not changed."
+					fi
+					rm -rf "$tmp"
 				else
 					echo -e "\nUser canceled."
 				fi

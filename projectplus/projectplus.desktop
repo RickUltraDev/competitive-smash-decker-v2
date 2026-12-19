@@ -1,7 +1,7 @@
 #!/usr/bin/env xdg-open
 [Desktop Entry]
-Exec=/home/deck/Applications/ProjectPlus/Faster_Project_Plus-x86-64.AppImage
-Icon=/home/deck/Applications/ProjectPlus/dolphin.ico
+Exec=flatpak run org.projectplusgame.project-plus-dolphin
+Icon=org.projectplusgame.project-plus-dolphin
 Name=Project+
 StartupNotify=false
 Terminal=false
