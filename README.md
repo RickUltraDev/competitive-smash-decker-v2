@@ -11,6 +11,18 @@
 >
 > The download links and commands below point to this v2 repository.
 
+## What's New in v2
+All changes so far are in the **Project+** menu. Here's what's different from the original script:
+
+- **Full setup in one step.** The new **FullSetup** option does everything for you: download, Steam Deck settings, desktop shortcut and Steam shortcuts. First it checks that you have everything you need (your Brawl ISO in the right folder, enough free space, Steam open, Project+ closed) and tells you what's missing before it changes anything.
+- **Add Project+ to Steam with one click.** The new **Steam** option adds Project+ to your Steam library, for offline play, netplay or both. The shortcut starts the game directly and takes you back to Steam when you quit, so it works in Game Mode.
+- **Uses the official Project+ app.** The script now installs the official Project+ Dolphin Flatpak (the same one the Project+ team publishes) instead of the old "Faster Project Plus" AppImage, which the official app has replaced.
+- **Controls that work out of the box.** The Steam Deck controls are set up for you, and moving the left stick no longer changes the volume by accident.
+- **Choose how you play.** The Steam Deck option asks if you play **Handheld** (pressing B closes the game in Desktop Mode) or with a **Keyboard** (B doesn't close the game).
+- **Steam Deck settings that keep yours.** The Steam Deck option only changes what it needs (SD card and game paths, Vulkan, fullscreen, 2x resolution, controls). Your other settings stay as they are; before, everything was overwritten.
+- **No password needed.** Project+ is installed just for your user, so the script never asks for your sudo password.
+- **Tested version shown.** The Project+ menu shows the last Project+ version tested with this script (v3.2.1b), so you know what to expect if a newer release is out.
+
 The goal of this project is to be the ultimate Swiss army knife for all things *Smash* on Steam Deck/Linux. Easily download, update, and install Smash 64 Remix, Slippi, Project+, and HewDraw Remix. You can also overclock your GameCube controller adapter, provided that you have a sudo password.
 
 That being said, there will still need to be a little bit of legwork needed on your part -- at least during the initial couple of steps -- which is detailed below.
