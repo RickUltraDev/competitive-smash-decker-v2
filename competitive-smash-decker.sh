@@ -94,6 +94,274 @@ sys.exit(1)
 PY2
 }
 
+# ---------------------------------------------------------------------------
+# Project+ steps. Each returns 0 on success; on failure it sets pp_err.
+# The single menu options and the full setup both use them.
+# ---------------------------------------------------------------------------
+
+# Download the official Project+ Netplay Flatpak package, install it for this user
+# (no password), put its SD card in Dolphin's Wii folder and point Dolphin at it.
+pp_download() {
+	pp_err=""
+	mkdir -p "$HOME/Applications"
+	local staging
+	staging=$(mktemp -d "$HOME/Applications/.projectplus-download-XXXXXX") || { pp_err="Could not create a temporary download folder."; return 1; }
+	
+	(
+	set -o pipefail
+	echo "5"
+	echo "# Finding the latest Project+ release..."
+	# (-o: works whether GitHub sends the release info on one line or many)
+	zip_url=$(curl -fsSL "$project_plus_releases" | grep -o '"browser_download_url": *"[^"]*"' | cut -d '"' -f 4 | grep '\.Netplay\.Linux\.Flatpak\.zip$' | head -1) || exit 1
+	[ -n "$zip_url" ] || exit 1
+	
+	echo "10"
+	echo "# Downloading Project+ (about 1.8 GB, this takes a while)..."
+	wget -q -O "$staging/projectplus.zip" "$zip_url" || exit 1
+	
+	echo "80"
+	echo "# Extracting..."
+	unzip -q -o -j "$staging/projectplus.zip" '*.flatpak' 'sd.raw' -d "$staging" || exit 1
+	rm -f "$staging/projectplus.zip"
+	ls "$staging"/*.flatpak > /dev/null 2>&1 && [ -f "$staging/sd.raw" ] || exit 1
+	) | progress_bar ""
+	
+	if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+		rm -rf "$staging"
+		pp_err="Project+ download failed. Nothing was changed.\n\nCheck your internet connection and free space, then try again."
+		return 1
+	fi
+	
+	echo -e "\nInstalling the Project+ Flatpak..."
+	if ! flatpak install --user --assumeyes --reinstall --bundle "$staging"/*.flatpak; then
+		rm -rf "$staging"
+		pp_err="Installing the Project+ Flatpak failed. Your Project+ install and SD card were not changed."
+		return 1
+	fi
+	
+	# put the new SD card in Dolphin's Wii folder (replaces the old one)
+	mkdir -p "$project_plus_user/Wii"
+	mv -f "$staging/sd.raw" "$project_plus_sd"
+	rm -rf "$staging"
+	
+	# point Dolphin at the SD card (and the Brawl ISO, if it's there)
+	mkdir -p "$project_plus_user/Config"
+	if ! set_ini "$project_plus_user/Config/Dolphin.ini" General WiiSDCardPath "$project_plus_sd" \
+	|| { [ -f "$brawl_ROM" ] && ! set_ini "$project_plus_user/Config/Dolphin.ini" Core DefaultISO "$brawl_ROM"; }; then
+		pp_err="Project+ was installed, but its SD card setting could not be updated.\n\nSet it in Dolphin under Config > Wii > SD Card Path:\n$project_plus_sd"
+		return 1
+	fi
+	return 0
+}
+
+# pp_steamdeck <Handheld|Keyboard>: merge the Steam Deck templates into Dolphin's settings
+pp_steamdeck() {
+	pp_err=""
+	local setup=$1 tmp config="$project_plus_user/Config"
+	tmp=$(mktemp -d) || { pp_err="Could not create a temporary folder."; return 1; }
+	echo -e "\nDownloading configuration, graphics, controller and hotkey templates..."
+	# Hotkeys.ini: Dolphin's default hotkeys minus the ones Steam's Desktop Layout
+	# triggers by accident (left stick = arrows -> volume, B = Escape -> stop)
+	if ! { wget -q -O "$tmp/Dolphin.ini" "$repo_raw/projectplus/Dolphin.ini" \
+	&& wget -q -O "$tmp/GFX.ini" "$repo_raw/projectplus/GFX.ini" \
+	&& wget -q -O "$tmp/GCPadNew.ini" "$repo_raw/projectplus/GCPadNew.ini" \
+	&& wget -q -O "$tmp/Hotkeys.ini" "$repo_raw/projectplus/Hotkeys.ini"; }; then
+		rm -rf "$tmp"
+		pp_err="Could not download the Steam Deck template. Your settings were not changed."
+		return 1
+	fi
+	# Handheld: keep Dolphin's Stop hotkey (Escape = Steam's B) so the game can be closed without a keyboard
+	if [ "$setup" == "Handheld" ]; then
+		sed -i 's|^General/Stop = *$|General/Stop = Escape|' "$tmp/Hotkeys.ini"
+	fi
+	# the template assumes the user is "deck"; use the real home folder
+	sed -i "s|/home/deck|$HOME|g" "$tmp/Dolphin.ini"
+	
+	echo -e "\nApplying templates..."
+	mkdir -p "$config"
+	# only the settings in the templates change; everything else is kept
+	if merge_ini "$config/Dolphin.ini" "$tmp/Dolphin.ini" \
+	&& merge_ini "$config/GFX.ini" "$tmp/GFX.ini" \
+	&& merge_ini "$config/GCPadNew.ini" "$tmp/GCPadNew.ini" \
+	&& merge_ini "$config/Hotkeys.ini" "$tmp/Hotkeys.ini"; then
+		rm -rf "$tmp"
+		return 0
+	fi
+	rm -rf "$tmp"
+	pp_err="Applying the Steam Deck template failed."
+	return 1
+}
+
+# desktop shortcut (the Flatpak already adds Project+ to the Applications menu)
+pp_shortcut() {
+	pp_err=""
+	local tmp
+	tmp=$(mktemp -d) || { pp_err="Could not create a temporary folder."; return 1; }
+	echo -e "\nFetching desktop shortcut..."
+	if wget -q -O "$tmp/projectplus.desktop" "$repo_raw/projectplus/projectplus.desktop"; then
+		mkdir -p "$HOME/Desktop"
+		chmod +x "$tmp/projectplus.desktop"
+		cp "$tmp/projectplus.desktop" "$HOME/Desktop/"
+		rm -rf "$tmp"
+		return 0
+	fi
+	rm -rf "$tmp"
+	pp_err="Could not download the Project+ shortcut. Check your internet connection and try again."
+	return 1
+}
+
+# pp_steam_ready: the checks the Steam step needs (sets pp_err if one fails)
+pp_steam_ready() {
+	pp_err=""
+	if ! command -v steamos-add-to-steam > /dev/null 2>&1; then
+		pp_err="Adding to Steam needs SteamOS (steamos-add-to-steam was not found).\n\nAdd Project+ to Steam manually with \"Add a Non-Steam Game\"."
+		return 1
+	fi
+	if ! pgrep -x steam > /dev/null 2>&1; then
+		pp_err="Steam is not running. Start Steam, then try again."
+		return 1
+	fi
+	return 0
+}
+
+# pp_steam <Both|Offline|Netplay>: add Steam shortcuts that start the launcher directly (-e)
+# and close Dolphin when the game stops (-b). Sets pp_msg with what happened.
+pp_steam() {
+	pp_err=""; pp_msg=""
+	local which=$1 launchers launcher name file added="" skipped="" failed=""
+	if ! flatpak info "$project_plus_app" > /dev/null 2>&1; then
+		pp_err="Project+ is not installed. Use \"Download\" first."
+		return 1
+	fi
+	pp_steam_ready || return 1
+	# the launchers are copied into Dolphin's user folder on Project+'s first start;
+	# run that same copy now in case Project+ hasn't been opened yet
+	if ! [ -f "$project_plus_user/Launcher/Project+ Offline Launcher.dol" ] || ! [ -f "$project_plus_user/Launcher/Project+ Netplay Launcher.dol" ]; then
+		flatpak run --command=sh "$project_plus_app" -c 'cp -ru /app/share/project-plus-dolphin/user /var/data/project-plus-dolphin/' > /dev/null 2>&1
+	fi
+	if ! [ -f "$project_plus_user/Launcher/Project+ Offline Launcher.dol" ] || ! [ -f "$project_plus_user/Launcher/Project+ Netplay Launcher.dol" ]; then
+		pp_err="The Project+ launchers were not found.\n\nOpen Project+ once with \"Configure\", close it, then try again."
+		return 1
+	fi
+	
+	if [ "$which" == "Both" ]; then
+		launchers="Offline Netplay"
+	else
+		launchers="$which"
+	fi
+	mkdir -p "$project_plus_steam_dir"
+	for launcher in $launchers; do
+		if [ "$launcher" == "Offline" ]; then
+			name="Project+"; file="projectplus-offline.desktop"
+		else
+			name="Project+ Netplay"; file="projectplus-netplay.desktop"
+		fi
+		if steam_has_shortcut "$name"; then
+			skipped="$skipped\n- $name"
+			continue
+		fi
+		cat > "$project_plus_steam_dir/$file" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=$name
+Exec=/usr/bin/flatpak run $project_plus_app -b -e "$project_plus_user/Launcher/Project+ $launcher Launcher.dol"
+Icon=$project_plus_user/Launcher/Project+ $launcher Launcher.png
+Terminal=false
+Categories=Game;
+DESKTOP
+		if steamos-add-to-steam "$project_plus_steam_dir/$file"; then
+			added="$added\n- $name"
+		else
+			failed="$failed\n- $name"
+		fi
+	done
+	
+	[ -n "$added" ] && pp_msg="Added to Steam:$added\n\n"
+	[ -n "$skipped" ] && pp_msg="${pp_msg}Already in Steam (not added again):$skipped\n\n"
+	if [ -n "$failed" ]; then
+		pp_err="${pp_msg}Could not add to Steam:$failed"
+		return 1
+	fi
+	return 0
+}
+
+# pp_prereq_report: print the full-setup prerequisites, one marked line each;
+# returns 1 if any is missing
+pp_prereq_report() {
+	local ok="<span foreground='#3fb950'><b>✔</b></span>" bad="<span foreground='#e5534b'><b>✘</b></span>" status=0 free
+	if [ -f "$brawl_ROM" ]; then
+		echo "$ok Brawl ISO found: $brawl_ROM"
+	else
+		echo "$bad <b>Brawl ISO not found.</b> Put your own dump of Super Smash Bros. Brawl (NTSC-U) at:\n      $brawl_ROM"
+		status=1
+	fi
+	free=$(df --output=avail -B1 "$HOME" 2>/dev/null | tail -1)
+	if [ "${free:-0}" -ge $((4 * 1024 * 1024 * 1024)) ]; then
+		echo "$ok At least 4 GB free (the download needs it temporarily)"
+	else
+		echo "$bad <b>Not enough free space.</b> The download needs at least 4 GB free in your home folder."
+		status=1
+	fi
+	if pp_steam_ready; then
+		echo "$ok Steam is running (needed to add the Steam shortcuts)"
+	else
+		echo "$bad <b>${pp_err%%\\n*}</b>"
+		status=1
+	fi
+	if pgrep -f "project-plus-dolphin -u" > /dev/null 2>&1; then
+		echo "$bad <b>Project+ is open.</b> Close it first."
+		status=1
+	else
+		echo "$ok Project+ is closed"
+	fi
+	return $status
+}
+
+# pp_full_setup: check prerequisites, ask both questions up front, then run every step
+pp_full_setup() {
+	local report setup which summary="" failed=0
+	report=$(pp_prereq_report)
+	if [ $? -ne 0 ]; then
+		error "<b>Full setup can't start yet.</b>\n\n$report\n\nFix the items marked ✘, then try again. Nothing was changed."
+		return
+	fi
+	if ! ( question "<b>Full setup</b> will:\n  1. Download and install Project+ (about 1.8 GB)\n  2. Apply Steam Deck settings, controller layout and hotkeys\n  3. Add a desktop shortcut\n  4. Add Project+ to Steam\n\n<b>Prerequisites</b>\n$report\n\n<b>Your Project+ SD card is replaced, and the Steam Deck settings overwrite yours.</b>\n\nContinue?" ); then
+		echo -e "\nUser canceled."
+		return
+	fi
+	setup=$(projectplus_setup_menu) && [ -n "$setup" ] || { echo -e "\nUser canceled."; return; }
+	which=$(projectplus_steam_menu) && [ -n "$which" ] || { echo -e "\nUser canceled."; return; }
+	
+	# 1. download + install (everything else depends on it)
+	if ! pp_download; then
+		error "Full setup stopped at step 1 (download and install).\n\n$pp_err"
+		return
+	fi
+	summary="✔ Project+ downloaded and installed"
+	# 2-4 are independent: keep going if one fails, and report it at the end
+	if pp_steamdeck "$setup"; then
+		summary="$summary\n✔ Steam Deck settings applied ($setup)"
+	else
+		summary="$summary\n✘ Steam Deck settings: $pp_err"; failed=1
+	fi
+	if pp_shortcut; then
+		summary="$summary\n✔ Desktop shortcut added"
+	else
+		summary="$summary\n✘ Desktop shortcut: $pp_err"; failed=1
+	fi
+	if pp_steam "$which"; then
+		summary="$summary\n✔ Steam: ${pp_msg%\\n\\n}"
+	else
+		summary="$summary\n✘ Steam: $pp_err"; failed=1
+	fi
+	
+	if [ $failed -eq 0 ]; then
+		info "<b>Full setup complete!</b>\n\n$summary"
+	else
+		error "<b>Full setup finished with problems.</b>\n\n$summary"
+	fi
+}
+
 # set_ini <file.ini> <section> <key> <value>
 set_ini() {
 	local tmpl
@@ -140,7 +408,7 @@ slippi_menu() {
 }
 
 projectplus_menu() {
-	zen_nospam --width 700 --height 420 --list --radiolist --multiple --title "$title"\
+	zen_nospam --width 760 --height 460 --list --radiolist --multiple --title "$title"\
 	--text "<span foreground='#e5534b'><b>NOTE: last version tested with this script: Project+ $project_plus_tested_version</b></span>\n<span foreground='#c9d1d9'>Download always gets the latest release; newer versions may work but haven't been tested.</span>"\
 	--column ""\
 	--column "Option"\
@@ -151,6 +419,7 @@ projectplus_menu() {
 	FALSE Shortcut "Create a desktop shortcut"\
 	FALSE Steam "Add Project+ to Steam (Offline, Netplay or both; starts the game directly)"\
 	FALSE SteamDeck "Apply Steam Deck graphics, configuration and controller settings"\
+	FALSE FullSetup "Full setup: download, install, Steam Deck settings, desktop shortcut and Steam"\
 	TRUE Exit "Exit this submenu"
 }
 
@@ -355,56 +624,10 @@ Choice=$(main_menu)
 				break
 					
 			elif [ "$Choice" == "Download" ]; then
-				# Download the official Project+ Netplay Flatpak package into a temporary
-				# folder, install the Flatpak, then put its SD card where Dolphin expects it.
-				mkdir -p "$HOME/Applications"
-				staging=$(mktemp -d "$HOME/Applications/.projectplus-download-XXXXXX") || { error "Could not create a temporary download folder."; continue; }
-				
-				(
-				set -o pipefail
-				echo "5"
-				echo "# Finding the latest Project+ release..."
-				# (-o: works whether GitHub sends the release info on one line or many)
-				zip_url=$(curl -fsSL "$project_plus_releases" | grep -o '"browser_download_url": *"[^"]*"' | cut -d '"' -f 4 | grep '\.Netplay\.Linux\.Flatpak\.zip$' | head -1) || exit 1
-				[ -n "$zip_url" ] || exit 1
-				
-				echo "10"
-				echo "# Downloading Project+ (about 1.8 GB, this takes a while)..."
-				wget -q -O "$staging/projectplus.zip" "$zip_url" || exit 1
-				
-				echo "80"
-				echo "# Extracting..."
-				unzip -q -o -j "$staging/projectplus.zip" '*.flatpak' 'sd.raw' -d "$staging" || exit 1
-				rm -f "$staging/projectplus.zip"
-				ls "$staging"/*.flatpak > /dev/null 2>&1 && [ -f "$staging/sd.raw" ] || exit 1
-				) | progress_bar ""
-				
-				if [ "${PIPESTATUS[0]}" -ne 0 ]; then
-					rm -rf "$staging"
-					error "Project+ download failed. Nothing was changed.\n\nCheck your internet connection and free space, then try again."
-					continue
-				fi
-				
-				# install for this user only, so no password is needed
-				echo -e "\nInstalling the Project+ Flatpak..."
-				if ! flatpak install --user --assumeyes --reinstall --bundle "$staging"/*.flatpak; then
-					rm -rf "$staging"
-					error "Installing the Project+ Flatpak failed. Your Project+ install and SD card were not changed."
-					continue
-				fi
-				
-				# put the new SD card in Dolphin's Wii folder (replaces the old one)
-				mkdir -p "$project_plus_user/Wii"
-				mv -f "$staging/sd.raw" "$project_plus_sd"
-				rm -rf "$staging"
-				
-				# point Dolphin at the SD card (and the Brawl ISO, if it's there)
-				mkdir -p "$project_plus_user/Config"
-				if set_ini "$project_plus_user/Config/Dolphin.ini" General WiiSDCardPath "$project_plus_sd" \
-				&& { ! [ -f "$brawl_ROM" ] || set_ini "$project_plus_user/Config/Dolphin.ini" Core DefaultISO "$brawl_ROM"; }; then
+				if pp_download; then
 					info "Project+ downloaded/updated!"
 				else
-					error "Project+ was installed, but its SD card setting could not be updated.\n\nSet it in Dolphin under Config > Wii > SD Card Path:\n$project_plus_sd"
+					error "$pp_err"
 				fi
 			
 			elif [ "$Choice" == "Configure" ]; then
@@ -418,121 +641,40 @@ Choice=$(main_menu)
 				xdg-open https://projectplusgame.com/changes
 
 			elif [ "$Choice" == "Shortcut" ]; then
-				# the Flatpak already adds Project+ to the Applications menu; this adds a desktop shortcut
-				tmp=$(mktemp -d) || { error "Could not create a temporary folder."; continue; }
-				echo -e "\nFetching desktop shortcut..."
-				if wget -q -O "$tmp/projectplus.desktop" "$repo_raw/projectplus/projectplus.desktop"; then
-					mkdir -p "$HOME/Desktop"
-					chmod +x "$tmp/projectplus.desktop"
-					cp "$tmp/projectplus.desktop" "$HOME/Desktop/"
+				if pp_shortcut; then
 					info "Project+ shortcut added to your desktop!"
 				else
-					error "Could not download the Project+ shortcut. Check your internet connection and try again."
+					error "$pp_err"
 				fi
-				rm -rf "$tmp"
 
 			elif [ "$Choice" == "Steam" ]; then
-				# add one Steam shortcut per launcher; Steam starts the launcher directly (-e) and
-				# closes Dolphin when the game stops (-b)
+				# check what we can before asking which shortcuts
 				if ! flatpak info "$project_plus_app" > /dev/null 2>&1; then
 					error "Project+ is not installed. Use \"Download\" first."
 					continue
 				fi
-				if ! [ -f "$project_plus_user/Launcher/Project+ Offline Launcher.dol" ] || ! [ -f "$project_plus_user/Launcher/Project+ Netplay Launcher.dol" ]; then
-					error "The Project+ launchers were not found.\n\nOpen Project+ once with \"Configure\", close it, then try again."
-					continue
-				fi
-				if ! command -v steamos-add-to-steam > /dev/null 2>&1; then
-					error "Adding to Steam needs SteamOS (steamos-add-to-steam was not found).\n\nAdd Project+ to Steam manually with \"Add a Non-Steam Game\"."
-					continue
-				fi
-				if ! pgrep -x steam > /dev/null 2>&1; then
-					error "Steam is not running. Start Steam, then try again."
-					continue
-				fi
-				
+				pp_steam_ready || { error "$pp_err"; continue; }
 				which=$(projectplus_steam_menu) && [ -n "$which" ] || { echo -e "\nUser canceled."; continue; }
-				if [ "$which" == "Both" ]; then
-					launchers="Offline Netplay"
+				if pp_steam "$which"; then
+					info "${pp_msg}Find them in your Steam library under Non-Steam."
 				else
-					launchers="$which"
-				fi
-				
-				mkdir -p "$project_plus_steam_dir"
-				added=""; skipped=""; failed=""
-				for launcher in $launchers; do
-					if [ "$launcher" == "Offline" ]; then
-						name="Project+"; file="projectplus-offline.desktop"
-					else
-						name="Project+ Netplay"; file="projectplus-netplay.desktop"
-					fi
-					if steam_has_shortcut "$name"; then
-						skipped="$skipped\n- $name"
-						continue
-					fi
-					cat > "$project_plus_steam_dir/$file" <<EOF
-[Desktop Entry]
-Type=Application
-Name=$name
-Exec=/usr/bin/flatpak run $project_plus_app -b -e "$project_plus_user/Launcher/Project+ $launcher Launcher.dol"
-Icon=$project_plus_user/Launcher/Project+ $launcher Launcher.png
-Terminal=false
-Categories=Game;
-EOF
-					if steamos-add-to-steam "$project_plus_steam_dir/$file"; then
-						added="$added\n- $name"
-					else
-						failed="$failed\n- $name"
-					fi
-				done
-				
-				msg=""
-				[ -n "$added" ] && msg="Added to Steam:$added\n\n"
-				[ -n "$skipped" ] && msg="${msg}Already in Steam (not added again):$skipped\n\n"
-				if [ -n "$failed" ]; then
-					error "${msg}Could not add to Steam:$failed"
-				else
-					info "${msg}Find them in your Steam library under Non-Steam."
+					error "$pp_err"
 				fi
 
 			elif [ "$Choice" == "SteamDeck" ]; then
 				if ( question "This will apply the Steam Deck settings, controller layout and hotkeys to Project+. Proceed?" ) \
 				&& setup=$(projectplus_setup_menu) && [ -n "$setup" ]; then
-					tmp=$(mktemp -d) || { error "Could not create a temporary folder."; continue; }
-					echo -e "\nDownloading configuration, graphics, controller and hotkey templates..."
-					# Hotkeys.ini: Dolphin's default hotkeys minus the ones Steam's Desktop Layout
-					# triggers by accident (left stick = arrows -> volume, B = Escape -> stop)
-					if wget -q -O "$tmp/Dolphin.ini" "$repo_raw/projectplus/Dolphin.ini" \
-					&& wget -q -O "$tmp/GFX.ini" "$repo_raw/projectplus/GFX.ini" \
-					&& wget -q -O "$tmp/GCPadNew.ini" "$repo_raw/projectplus/GCPadNew.ini" \
-					&& wget -q -O "$tmp/Hotkeys.ini" "$repo_raw/projectplus/Hotkeys.ini"; then
-						config="$project_plus_user/Config"
-						# Handheld: keep Dolphin's Stop hotkey (Escape = Steam's B) so the game can be closed without a keyboard
-						if [ "$setup" == "Handheld" ]; then
-							sed -i 's|^General/Stop = *$|General/Stop = Escape|' "$tmp/Hotkeys.ini"
-						fi
-						
-						# the template assumes the user is "deck"; use the real home folder
-						sed -i "s|/home/deck|$HOME|g" "$tmp/Dolphin.ini"
-						
-						echo -e "\nApplying templates..."
-						mkdir -p "$config"
-						# only the settings in the templates change; everything else is kept
-						if merge_ini "$config/Dolphin.ini" "$tmp/Dolphin.ini" \
-						&& merge_ini "$config/GFX.ini" "$tmp/GFX.ini" \
-						&& merge_ini "$config/GCPadNew.ini" "$tmp/GCPadNew.ini" \
-						&& merge_ini "$config/Hotkeys.ini" "$tmp/Hotkeys.ini"; then
-							info "Steam Deck template applied!"
-						else
-							error "Applying the Steam Deck template failed."
-						fi
+					if pp_steamdeck "$setup"; then
+						info "Steam Deck template applied!"
 					else
-						error "Could not download the Steam Deck template. Your settings were not changed."
+						error "$pp_err"
 					fi
-					rm -rf "$tmp"
 				else
 					echo -e "\nUser canceled."
 				fi
+
+			elif [ "$Choice" == "FullSetup" ]; then
+				pp_full_setup
 			fi
 		done
 	

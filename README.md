@@ -29,6 +29,7 @@ That being said, there will still need to be a little bit of legwork needed on y
   - apply Steam Deck settings: SD card and Brawl ISO paths, Vulkan, fullscreen, 2x resolution, Steam Deck controller layout and hotkeys
   - create a desktop shortcut
   - add Project+ to Steam (Offline launcher, Netplay launcher or both); the Steam shortcut starts the game directly and returns to Steam when the game stops
+  - **full setup**: does all of the above in one go, after checking the prerequisites below
 - [Smash Ultimate HDR](https://github.com/HDR-Development/HDR-Releases)
   - download or update the HDR Launcher
   - automatic creation of `legacy_discovery`, 100% save data, [Yuzu latency slider](https://github.com/saad-script/local-latency-slider), and configuration of the `qtconfig.ini` file for online multiplayer once the game has been run at least once
@@ -86,6 +87,12 @@ After adding Mupen GUI and Smash 64 as non-Steam shortcuts, you may want to conf
 
 - **Download** installs the Flatpak for your user and puts the SD card at `~/.var/app/org.projectplusgame.project-plus-dolphin/data/project-plus-dolphin/user/Wii/sd.raw`. **It replaces the existing SD card without a backup**, so copy it first if you've added anything to it.
 - **Settings** are in `~/.var/app/org.projectplusgame.project-plus-dolphin/data/project-plus-dolphin/user/Config/`. The Steam Deck option only changes the settings it needs; everything else is kept.
+- **Full setup** (last option in the Project+ menu) first checks the prerequisites and stops if one is missing:
+  - your own Super Smash Bros. Brawl dump at `~/Emulation/roms/wii/ssbb.iso`
+  - at least 4 GB free in your home folder (needed temporarily for the download)
+  - Steam running (to add the Steam shortcuts) and Project+ closed
+
+  It then asks both questions up front (Handheld or Keyboard, and which Steam shortcuts), so you can leave it running during the download, and shows one summary at the end.
 - **Steam Deck option** asks how you'll play:
   - **Handheld** (default): pressing **B** closes the game in Desktop Mode (not in Game Mode).
   - **Keyboard**: B doesn't close the game; close it with the keyboard.
