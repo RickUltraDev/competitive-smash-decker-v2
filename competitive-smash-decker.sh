@@ -63,6 +63,37 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
 PY
 }
 
+# steam_has_shortcut <name>: true if any Steam user already has a non-Steam shortcut with that name
+steam_has_shortcut() {
+	python3 -I - "$1" "$HOME"/.local/share/Steam/userdata/*/config/shortcuts.vdf <<'PY2'
+import struct, sys
+name, files = sys.argv[1], sys.argv[2:]
+def names(data):
+	# binary VDF: walk it and yield every "AppName"/"appname" string value
+	i = 0
+	while i < len(data):
+		t = data[i]; i += 1
+		if t == 8:
+			continue
+		j = data.index(b"\0", i); key = data[i:j].decode("utf-8", "replace"); i = j + 1
+		if t == 1:
+			j = data.index(b"\0", i); val = data[i:j].decode("utf-8", "replace"); i = j + 1
+			if key.lower() == "appname":
+				yield val
+		elif t == 2:
+			i += 4
+		elif t != 0:
+			return
+for f in files:
+	try:
+		if name in names(open(f, "rb").read()):
+			sys.exit(0)
+	except OSError:
+		pass
+sys.exit(1)
+PY2
+}
+
 # set_ini <file.ini> <section> <key> <value>
 set_ini() {
 	local tmpl
@@ -109,7 +140,8 @@ slippi_menu() {
 }
 
 projectplus_menu() {
-	zen_nospam --width 700 --height 350 --list --radiolist --multiple --title "$title"\
+	zen_nospam --width 700 --height 420 --list --radiolist --multiple --title "$title"\
+	--text "<span foreground='#e5534b'><b>NOTE: last version tested with this script: Project+ $project_plus_tested_version</b></span>\n<span foreground='#c9d1d9'>Download always gets the latest release; newer versions may work but haven't been tested.</span>"\
 	--column ""\
 	--column "Option"\
 	--column="Description"\
@@ -117,6 +149,7 @@ projectplus_menu() {
 	FALSE Configure "Configure or play Project+"\
 	FALSE Changelog "View changelog (will open your web browser)"\
 	FALSE Shortcut "Create a desktop shortcut"\
+	FALSE Steam "Add Project+ to Steam (Offline, Netplay or both; starts the game directly)"\
 	FALSE SteamDeck "Apply Steam Deck graphics, configuration and controller settings"\
 	TRUE Exit "Exit this submenu"
 }
@@ -129,6 +162,17 @@ projectplus_setup_menu() {
 	--column="What happens"\
 	TRUE Handheld "Steam Deck only: pressing B closes the game in Desktop Mode (not in Game Mode)"\
 	FALSE Keyboard "Keyboard connected: B doesn't close the game (close it with the keyboard)"
+}
+
+projectplus_steam_menu() {
+	zen_nospam --width 600 --height 250 --list --radiolist --title "$title"\
+	--text "Which Project+ shortcuts do you want in Steam?"\
+	--column ""\
+	--column "Shortcut"\
+	--column="What it starts"\
+	TRUE Both "Project+ (Offline) and Project+ Netplay"\
+	FALSE Offline "Project+: the Offline Launcher"\
+	FALSE Netplay "Project+ Netplay: the Netplay Launcher"
 }
 
 hdr_menu() {
@@ -167,9 +211,12 @@ hdr_launcher=$HOME/Applications/HDR/HDRLauncher.AppImage
 
 # Project+ (official Flatpak)
 project_plus_app=org.projectplusgame.project-plus-dolphin
+project_plus_tested_version=v3.2.1b
 project_plus_releases=https://api.github.com/repos/Project-Plus-Development-Team/Project-Plus-Dolphin/releases/latest
 project_plus_user=$HOME/.var/app/$project_plus_app/data/project-plus-dolphin/user
 project_plus_sd=$project_plus_user/Wii/sd.raw
+# shortcut files handed to Steam (kept, because Steam reads them after we return; overwritten on each run)
+project_plus_steam_dir=$HOME/.local/share/competitive-smash-decker/steam
 
 # paths
 # where this script downloads its own templates from (v2 repo)
@@ -383,6 +430,70 @@ Choice=$(main_menu)
 					error "Could not download the Project+ shortcut. Check your internet connection and try again."
 				fi
 				rm -rf "$tmp"
+
+			elif [ "$Choice" == "Steam" ]; then
+				# add one Steam shortcut per launcher; Steam starts the launcher directly (-e) and
+				# closes Dolphin when the game stops (-b)
+				if ! flatpak info "$project_plus_app" > /dev/null 2>&1; then
+					error "Project+ is not installed. Use \"Download\" first."
+					continue
+				fi
+				if ! [ -f "$project_plus_user/Launcher/Project+ Offline Launcher.dol" ] || ! [ -f "$project_plus_user/Launcher/Project+ Netplay Launcher.dol" ]; then
+					error "The Project+ launchers were not found.\n\nOpen Project+ once with \"Configure\", close it, then try again."
+					continue
+				fi
+				if ! command -v steamos-add-to-steam > /dev/null 2>&1; then
+					error "Adding to Steam needs SteamOS (steamos-add-to-steam was not found).\n\nAdd Project+ to Steam manually with \"Add a Non-Steam Game\"."
+					continue
+				fi
+				if ! pgrep -x steam > /dev/null 2>&1; then
+					error "Steam is not running. Start Steam, then try again."
+					continue
+				fi
+				
+				which=$(projectplus_steam_menu) && [ -n "$which" ] || { echo -e "\nUser canceled."; continue; }
+				if [ "$which" == "Both" ]; then
+					launchers="Offline Netplay"
+				else
+					launchers="$which"
+				fi
+				
+				mkdir -p "$project_plus_steam_dir"
+				added=""; skipped=""; failed=""
+				for launcher in $launchers; do
+					if [ "$launcher" == "Offline" ]; then
+						name="Project+"; file="projectplus-offline.desktop"
+					else
+						name="Project+ Netplay"; file="projectplus-netplay.desktop"
+					fi
+					if steam_has_shortcut "$name"; then
+						skipped="$skipped\n- $name"
+						continue
+					fi
+					cat > "$project_plus_steam_dir/$file" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Exec=/usr/bin/flatpak run $project_plus_app -b -e "$project_plus_user/Launcher/Project+ $launcher Launcher.dol"
+Icon=$project_plus_user/Launcher/Project+ $launcher Launcher.png
+Terminal=false
+Categories=Game;
+EOF
+					if steamos-add-to-steam "$project_plus_steam_dir/$file"; then
+						added="$added\n- $name"
+					else
+						failed="$failed\n- $name"
+					fi
+				done
+				
+				msg=""
+				[ -n "$added" ] && msg="Added to Steam:$added\n\n"
+				[ -n "$skipped" ] && msg="${msg}Already in Steam (not added again):$skipped\n\n"
+				if [ -n "$failed" ]; then
+					error "${msg}Could not add to Steam:$failed"
+				else
+					info "${msg}Find them in your Steam library under Non-Steam."
+				fi
 
 			elif [ "$Choice" == "SteamDeck" ]; then
 				if ( question "This will apply the Steam Deck settings, controller layout and hotkeys to Project+. Proceed?" ) \
